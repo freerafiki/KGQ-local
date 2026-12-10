@@ -23,6 +23,15 @@ import time
 from dotenv import load_dotenv
 from neo4j import GraphDatabase, RoutingControl
 
+import nltk
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+
+# TODO: move to app?
+nltk.download("stopwords")
+nltk.download("punkt")
+nltk.download("punkt_tab")
+
 import query_config
 from embedding_text import _s, rerank_text, rerank_text_key
 from query_config import chooseSourceWeights, encode_query, thresholds_for
@@ -890,11 +899,27 @@ def embed_query(text: str):
     """
     return encode_query(text)
 
+def augment_query(text:str, augment_mode:str) -> str:
+    """
+    """
+    return text
+
+def remove_stopwords(text:str, languages:list) -> str:
+    """
+    Remove stopwords from possibly more languages from the text string
+    """
+    tokens = word_tokenize(text.lower())
+    our_stopwords = []
+    for language in languages:
+        our_stopwords += stopwords.words(language)
+    our_stop_words = set(our_stopwords)
+    text_without_stopwords = [word for word in tokens if word not in our_stop_words]
+    return text_without_stopwords
 
 def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
                source_weights=None, types=None, mode="nl", thresholds=None,
                rerank_results=None, rerank_top_n=None, rerank_threshold=None,
-               reranker=None):
+               reranker=None, query_augmentation=False, remove_stopwords=True):
     """Run the search (hybrid by default; the text-only modes skip embedding).
 
     Args:
@@ -944,13 +969,20 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
         # rely on coalesce(sourceWeights[source], 1.0) in the fusion tail.
         source_weights = chooseSourceWeights(query_text) if mode == "nl" else {}
 
+
     if mode == "nl":
+        if query_augmentation:
+            qaug_start = time.time()
+            query_text = augment_query(query_text)
+            query_aug_time = time.time() - qaug_start
         start = time.time()
         query_embedding = embed_query(query_text)
         embedding_time = time.time() - start
     else:
         query_embedding = None
         embedding_time = 0.0
+        if remove_stopwords:
+            query_text = remove_stopwords(query_text)
 
     driver = get_driver()
     start_q = time.time()
@@ -990,6 +1022,7 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
         "query": query_text,
         "mode": mode,
         "types": tuple(types) if types else None,
+        "query_aug_time_s": round(query_aug_time, 4),
         "embedding_time_s": round(embedding_time, 4),
         "search_time_s": round(search_time, 4),
         "reranked": reranked,
