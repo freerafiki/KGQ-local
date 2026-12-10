@@ -899,9 +899,18 @@ def embed_query(text: str):
     """
     return encode_query(text)
 
-def augment_query(text:str, augment_mode:str) -> str:
+def augment_query(text:str, augment_mode:str, query_mode:str) -> str:
     """
+    Augment the query to include more results
     """
+    if augment_mode == 'synonym':
+        # replace 
+        
+    elif augment_mode == 'LLM':
+        # use LLM with prompt
+    else: # use hybrid method
+
+
     return text
 
 def remove_stopwords(text:str, languages:list) -> str:
@@ -969,12 +978,12 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
         # rely on coalesce(sourceWeights[source], 1.0) in the fusion tail.
         source_weights = chooseSourceWeights(query_text) if mode == "nl" else {}
 
+    if query_augmentation:
+        qaug_start = time.time()
+        query_text = augment_query(query_text, augment_mode='hybrid', query_mode=mode)
+        query_aug_time = time.time() - qaug_start
 
-    if mode == "nl":
-        if query_augmentation:
-            qaug_start = time.time()
-            query_text = augment_query(query_text)
-            query_aug_time = time.time() - qaug_start
+    if mode == "nl":        
         start = time.time()
         query_embedding = embed_query(query_text)
         embedding_time = time.time() - start

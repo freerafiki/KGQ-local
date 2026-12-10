@@ -323,3 +323,25 @@ def preload_reranker(spec=None):
         colbert_m3.get_colbert_model()
     else:
         get_reranker(name)
+
+# ------------------------
+#   query augmentation
+# ------------------------
+import csv
+from pathlib import Path
+
+def load_acronyms(path: str | Path) -> dict[str, list[str]]:
+    """Load acronym -> expansions from a CSV with columns: acronym,expansion"""
+    acronyms: dict[str, list[str]] = {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            key = row["acronym"].strip().lower()
+            value = row["expansion"].strip().lower()
+            # TODO: add second language
+            if key and value:
+                acronyms.setdefault(key, []).append(value)
+    return acronyms
+
+query_acronyms = load_acronyms('acronyms.csv')
+
+query_synonyms: dict[str, list[str]]
