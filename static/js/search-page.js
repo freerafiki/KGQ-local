@@ -201,7 +201,9 @@ const SearchPage = {
     // (the semantic strategy can match by meaning, with no shared word).
     const HIGHLIGHT_MODES = ['title', 'keywords', 'author'];
     const hlTerms = computed(() =>
-      HIGHLIGHT_MODES.includes(store.submittedMode) ? queryTerms(store.submittedQuery) : []);
+      HIGHLIGHT_MODES.includes(store.submittedMode)
+        ? queryTerms(store.submittedQuery, { dropStopwords: store.submittedMode === 'keywords' })
+        : []);
 
     // The line under the switcher describing the effective selection
     // (layer 3): the selected field's own text under word matching, the

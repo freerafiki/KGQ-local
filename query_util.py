@@ -23,15 +23,6 @@ import time
 from dotenv import load_dotenv
 from neo4j import GraphDatabase, RoutingControl
 
-import nltk
-from nltk.corpus import stopwords
-from nltk.tokenize import word_tokenize
-
-# TODO: move to app?
-nltk.download("stopwords")
-nltk.download("punkt")
-nltk.download("punkt_tab")
-
 import query_config
 from embedding_text import _s, rerank_text, rerank_text_key
 from query_config import chooseSourceWeights, encode_query, thresholds_for
@@ -99,7 +90,8 @@ _SOURCES_BY_LABEL = {
 # fulltext schema index: ..."), so app.py checks this list at startup and
 # logs which ones the connected database lacks.
 EXPECTED_FULLTEXT_INDEXES = (
-    "search_fulltext",     # _fulltext_fragment  (nl, keywords)
+    "search_fulltext_it",  # _fulltext_fragment  (nl, keywords) - italian analyzer
+    "search_fulltext_en",  # _fulltext_fragment  (nl, keywords) - english analyzer
     "title_fulltext",      # _title_fragment     (title)
     "authors_fulltext",    # _authors_fragment   (nl, author)
 )
@@ -137,6 +129,14 @@ def check_indexes():
 
 
 SEARCH_MODES = ("nl", "keywords", "title", "author")
+
+# Languages of the two `search_fulltext_*` indexes (analyzer = stopwords +
+# stemming of that language). None = query both.
+SEARCH_LANGUAGES = ("it", "en")
+_FULLTEXT_INDEX_BY_LANGUAGE = {
+    "it": "search_fulltext_it",
+    "en": "search_fulltext_en",
+}
 
 # Lucene query-parser metacharacters. The fulltext indexes hand the query
 # string straight to Lucene, so an unescaped '(' or '"' (e.g. "edilizia
@@ -353,15 +353,30 @@ RETURN
 """
 
 
-def _fulltext_fragment(labels):
-    """Fulltext source. `labels` empty tuple => all types, no WHERE clause."""
+def _fulltext_fragment(labels, language=None):
+    """Fulltext source. `labels` empty tuple => all types, no WHERE clause.
+
+    One source, two language indexes: the query runs against the Italian and
+    the English index (or just `language`'s) and each node keeps its best
+    score. The indexes cover the same nodes, so they must not count as two
+    independent votes in the wRRF fusion. Each index's analyzer strips its own
+    stopwords from the query.
+    """
     where = ""
     if labels:
         conds = " OR ".join(f"'{lab}' IN labels(result)" for lab in labels)
         where = f"\nWHERE {conds}"
+    indexes = ([_FULLTEXT_INDEX_BY_LANGUAGE[language]] if language
+               else list(_FULLTEXT_INDEX_BY_LANGUAGE.values()))
+    calls = "\nUNION ALL\n".join(
+        f"CALL db.index.fulltext.queryNodes('{index}', query, {{limit: $sourceK}})\n"
+        f"YIELD node, score\nRETURN node, score"
+        for index in indexes)
     return f"""
-CALL db.index.fulltext.queryNodes('search_fulltext', query, {{limit: $sourceK}})
-YIELD node AS result, score
+CALL (query) {{
+{calls}
+}}
+WITH node AS result, max(score) AS score
 WITH result, score{where}
 ORDER BY score DESC, result.id ASC
 """ + _ranked_tail('result', 'fulltext', lexical=True)
@@ -426,7 +441,7 @@ ORDER BY score DESC, oi.id ASC
 _cypher_cache = {}
 
 
-def _build_cypher(labels, mode="nl"):
+def _build_cypher(labels, mode="nl", language=None):
     """Compose the search query for the requested labels and search mode.
 
     `labels` is None / empty => no filter. Otherwise only the sources of the
@@ -435,26 +450,28 @@ def _build_cypher(labels, mode="nl"):
 
     `mode` selects WHICH sources participate (see run_search):
         nl        BM25 + every vector index + authors  (hybrid default)
-        keywords  BM25 over `search_fulltext` only
+        keywords  BM25 over `search_fulltext_it` + `search_fulltext_en` only
         title     BM25 over `title_fulltext` only
         author    BM25 over `authors_fulltext` only (Contribution rows)
-    The cache key therefore includes the mode: the fragment set differs.
+    `language` (None | "it" | "en") picks which search_fulltext_* index the
+    fulltext source reads. The cache key therefore includes mode and language:
+    the fragment set differs.
     """
     if mode not in SEARCH_MODES:
         raise ValueError(f"unknown search mode {mode!r}; expected one of {SEARCH_MODES}")
-    key = (mode, tuple(labels) if labels else ())
+    key = (mode, tuple(labels) if labels else (), language)
     cached = _cypher_cache.get(key)
     if cached is not None:
         return cached
 
     active = set(key[1])
+    type_filter = key[1]
     if not active:
         active = set(_ALL_LABELS)
-    type_filter = key[1]
 
     fragments = []
     if mode in ("nl", "keywords"):
-        fragments.append(_fulltext_fragment(type_filter))
+        fragments.append(_fulltext_fragment(type_filter, language))
     elif mode == "title":
         fragments.append(_title_fragment(type_filter))
     # author mode always runs the authors fragment: the label filter inside it
@@ -702,7 +719,7 @@ def _serialize(record):
         entry.update({
             "abstract": record['abstract'],
             "findings": record['findings'],
-            # Indexed by search_fulltext / title_fulltext: sent so the card
+            # Indexed by search_fulltext_* / title_fulltext: sent so the card
             # can show (and highlight) a match that is only in the subtitle.
             "subtitle": record['subtitle'],
             "submission_id": record['id'],
@@ -899,36 +916,108 @@ def embed_query(text: str):
     """
     return encode_query(text)
 
-def augment_query(text:str, augment_mode:str, query_mode:str) -> str:
-    """
-    Augment the query to include more results
-    """
-    if augment_mode == 'synonym':
-        # replace 
-        
-    elif augment_mode == 'LLM':
-        # use LLM with prompt
-    else: # use hybrid method
+# ---------------------------------------------------------------------------
+# Query expansion: handcrafted acronyms / synonyms (query_config, loaded from
+# CSV at import). Expansion APPENDS to the query, it never replaces a term, so
+# documents that only use the original wording still match.
+# Future: LLM rewriting / hybrid strategies plug in here.
+# ---------------------------------------------------------------------------
+_WORD = re.compile(r"\w+", re.UNICODE)
+
+# Cap on appended terms, so a query full of acronyms does not drown the
+# user's own words in the BM25 / embedding.
+MAX_EXPANSIONS = 8
+
+_lookup_cache = {}
 
 
-    return text
+def _norm_words(text):
+    return " ".join(_WORD.findall(text.lower()))
 
-def remove_stopwords(text:str, languages:list) -> str:
+
+def _lookup(language):
+    """(table, max_words) for `language` (None = both): lowercase term ->
+    expansions. Acronyms work both ways (PRG -> piano regolatore generale and
+    back); synonyms are symmetric groups and language-neutral."""
+    cached = _lookup_cache.get(language)
+    if cached is not None:
+        return cached
+    tables = {"it": query_config.query_acronyms_it,
+              "en": query_config.query_acronyms_en}
+    table = {}
+
+    def add(term, others):
+        term = _norm_words(term)
+        bucket = table.setdefault(term, [])
+        for other in others:
+            other = _norm_words(other)
+            if other and other != term and other not in bucket:
+                bucket.append(other)
+
+    for lang in ((language,) if language else SEARCH_LANGUAGES):
+        for acronym, expansions in tables[lang].items():
+            add(acronym, expansions)
+            for expansion in expansions:
+                add(expansion, [acronym])
+    for term, others in query_config.query_synonyms.items():
+        add(term, others)
+    table = {k: v for k, v in table.items() if k and v}
+    max_words = max((len(k.split()) for k in table), default=0)
+    _lookup_cache[language] = (table, max_words)
+    return _lookup_cache[language]
+
+
+def find_expansions(text, language=None):
+    """Acronym / synonym expansions for the terms found in `text`.
+
+    Scans the lowercase words left to right, longest multi-word term first,
+    non-overlapping. Expansions already present in the query are skipped.
     """
-    Remove stopwords from possibly more languages from the text string
+    table, max_words = _lookup(language)
+    if not table:
+        return []
+    words = _WORD.findall(text.lower())
+    present = " ".join(words)
+    found = []
+    i = 0
+    while i < len(words):
+        for n in range(min(max_words, len(words) - i), 0, -1):
+            key = " ".join(words[i:i + n])
+            if key in table:
+                for expansion in table[key]:
+                    if expansion not in found and expansion not in present:
+                        found.append(expansion)
+                i += n
+                break
+        else:
+            i += 1
+    return found[:MAX_EXPANSIONS]
+
+
+def build_query_texts(text, language=None, expand=True):
+    """The query in the two forms the retrieval sources need.
+
+    Returns (lucene_query, embedding_text, expansions):
+      - lucene_query:   user text escaped for Lucene, expansions appended as
+                        escaped quoted phrases (default operator = OR):
+                        `PRG "piano regolatore generale"`. Escaping happens
+                        BEFORE the quotes are added, so ours survive.
+      - embedding_text: plain text, `PRG (piano regolatore generale)`; the
+                        model must not see Lucene syntax.
     """
-    tokens = word_tokenize(text.lower())
-    our_stopwords = []
-    for language in languages:
-        our_stopwords += stopwords.words(language)
-    our_stop_words = set(our_stopwords)
-    text_without_stopwords = [word for word in tokens if word not in our_stop_words]
-    return text_without_stopwords
+    expansions = find_expansions(text, language) if expand else []
+    lucene = escape_lucene(text)
+    for expansion in expansions:
+        lucene += f' "{escape_lucene(expansion)}"'
+    embedding = text + (f" ({'; '.join(expansions)})" if expansions else "")
+    return lucene, embedding, expansions
+
 
 def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
+               language=None,
                source_weights=None, types=None, mode="nl", thresholds=None,
                rerank_results=None, rerank_top_n=None, rerank_threshold=None,
-               reranker=None, query_augmentation=False, remove_stopwords=True):
+               reranker=None, query_augmentation=True):
     """Run the search (hybrid by default; the text-only modes skip embedding).
 
     Args:
@@ -936,7 +1025,7 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
             "nl"        hybrid default: BM25 + every vector index + authors,
                         wRRF-fused (this is what the UI calls
                         "natural language")
-            "keywords"  BM25 over `search_fulltext` only
+            "keywords"  BM25 over `search_fulltext_it`/`_en` only
             "title"     BM25 over `title_fulltext` only
             "author"    BM25 over `authors_fulltext` only (Contribution rows)
             Text-only modes do NOT embed the query, so `embedding_time_s` is
@@ -957,10 +1046,16 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
         reranker: reranker spec: "colbert", "cross-encoder" (=
             query_config.RERANKER) or a query_config.RERANKER_MODELS name;
             None = server default (RERANKER_KIND / RERANKER).
+        language: None (default) | "it" | "en". Restricts the fulltext source
+            to that language's index and acronym table; None queries both.
+        query_augmentation: append handcrafted acronym / synonym expansions
+            (query_config CSVs) to the Lucene query and, in "nl" mode, to the
+            embedded text. Not applied in "author" mode (names).
 
     Returns:
         {
-          "query": str,
+          "query": str,               # as typed
+          "expansions": [str],        # appended acronym / synonym terms
           "mode": str,
           "types": [str] | None,
           "embedding_time_s": float,
@@ -971,6 +1066,9 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
     if mode not in SEARCH_MODES:
         raise ValueError(f"unknown search mode {mode!r}; expected one of {SEARCH_MODES}")
 
+    if language is not None and language not in SEARCH_LANGUAGES:
+        raise ValueError(f"unknown language {language!r}; expected one of {SEARCH_LANGUAGES}")
+
     if source_weights is None:
         # Only the hybrid mode fuses several sources, so only it needs the
         # length-based heuristic. Text-only modes run a single source, whose
@@ -978,27 +1076,26 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
         # rely on coalesce(sourceWeights[source], 1.0) in the fusion tail.
         source_weights = chooseSourceWeights(query_text) if mode == "nl" else {}
 
-    if query_augmentation:
-        qaug_start = time.time()
-        query_text = augment_query(query_text, augment_mode='hybrid', query_mode=mode)
-        query_aug_time = time.time() - qaug_start
+    qaug_start = time.time()
+    lucene_query, embedding_text, expansions = build_query_texts(
+        query_text, language, expand=query_augmentation and mode != "author")
+    query_aug_time = time.time() - qaug_start
 
-    if mode == "nl":        
+    if mode == "nl":
         start = time.time()
-        query_embedding = embed_query(query_text)
+        query_embedding = embed_query(embedding_text)
         embedding_time = time.time() - start
     else:
         query_embedding = None
         embedding_time = 0.0
-        if remove_stopwords:
-            query_text = remove_stopwords(query_text)
 
     driver = get_driver()
     start_q = time.time()
     records, summary, keys = driver.execute_query(
-        _build_cypher(types, mode),
-        # Lucene sees the escaped form; the embedding above used the raw text.
-        query=escape_lucene(query_text),
+        _build_cypher(types, mode, language),
+        # Lucene sees the escaped form (+ expansions); the embedding used the
+        # plain-text form.
+        query=lucene_query,
         queryVector=query_embedding,
         shortQueryVector=query_embedding,
         longQueryVector=query_embedding,
@@ -1029,6 +1126,7 @@ def run_search(query_text, source_k=20, final_k=50, rrf_constant=60,
 
     return {
         "query": query_text,
+        "expansions": expansions,
         "mode": mode,
         "types": tuple(types) if types else None,
         "query_aug_time_s": round(query_aug_time, 4),

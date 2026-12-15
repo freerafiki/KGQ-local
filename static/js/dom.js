@@ -244,20 +244,37 @@ export function clampInt(value, fallback) {
 }
 
 // ---- Match highlighting ----------------------------------------------------
-// Neo4j full-text search does not say WHERE it matched, but every search
-// index uses the `standard-no-stop-words` analyzer: lowercase + split on word
-// boundaries, no stemming, no accent folding. So the browser reproduces the
-// match exactly: a query word is a hit wherever the same whole word appears
-// (any case) in one of the fields the mode's index covers. Only the word
-// modes are highlighted; Natural language can match by meaning alone.
+// Neo4j full-text search does not say WHERE it matched, so the browser
+// approximates it: a query word is a hit wherever the same whole word appears
+// (any case) in one of the fields the mode's index covers. title/author use
+// the `standard-no-stop-words` analyzer (lowercase + word split, nothing
+// else), so there the match is exact. `keywords` uses the italian/english
+// analyzers, which also drop stopwords (filtered here too, see STOPWORDS) and
+// stem; stems and the acronym/synonym expansions the backend appends are NOT
+// reproduced, so those hits stay unmarked. Only the word modes are
+// highlighted; Natural language can match by meaning alone.
 
 // A word as Lucene's standard tokenizer sees it (an apostrophe between
 // letters stays inside the word: "dell'acqua").
 const WORD = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
 
-export function queryTerms(query) {
+// Compact it + en stopword list: what the language analyzers behind
+// search_fulltext_it / _en do not index, so highlighting them would mark
+// words the search ignored. Approximation, not the Lucene lists.
+const STOPWORDS = new Set((
+  'il lo la i gli le un uno una di a da in con su per tra fra e ed o ma che ' +
+  'del dello della dei degli delle al allo alla ai agli alle dal dallo dalla ' +
+  'dai dagli dalle nel nello nella nei negli nelle sul sullo sulla sui sugli ' +
+  'sulle non si come anche più è sono l un\' dell all dall nell sull ' +
+  'the a an of to in on at by for with from and or but not is are was were ' +
+  'be as it its this that these those'
+).split(/\s+/));
+
+// `dropStopwords`: for the modes whose analyzer removes them (keywords).
+export function queryTerms(query, { dropStopwords = false } = {}) {
   const words = String(query || '').toLowerCase().match(WORD) || [];
-  return [...new Set(words)];
+  const kept = dropStopwords ? words.filter(w => !STOPWORDS.has(w)) : words;
+  return [...new Set(kept)];
 }
 
 // Text -> [{t, hit}] segments; hit = whole word equal to a term (any case).

@@ -176,7 +176,7 @@ export const FACET_ENTRIES = [
 //   title     BM25 word match on title_fulltext: Italian title (A1),
 //             official title (C2), subtitle, project name
 //   author    BM25 on authors_fulltext (Author / Institution names)
-//   keywords  BM25 word match on search_fulltext: official title, subtitle,
+//   keywords  BM25 word match on search_fulltext_it/_en: official title, subtitle,
 //             abstract, findings, indication text/motivation, gap text,
 //             project description (not the Italian A1 title)
 //   nl        hybrid: the keywords index + authors + every vector index

@@ -54,7 +54,7 @@ missing (it skips `done` nodes and uses `IF NOT EXISTS` for indexes).
 ## Graph rebuilt via `KGB/graph_io.py import`
 
 `graph_io.py` snapshots carry only range/text/point indexes: the
-**full-text** indexes the API queries by name (`search_fulltext`,
+**full-text** indexes the API queries by name (`search_fulltext_it`, `search_fulltext_en`,
 `title_fulltext`, `authors_fulltext`) are owned by this repo and are NOT in
 the snapshot. After every import, recreate them (no embedding model needed,
 safe to re-run):

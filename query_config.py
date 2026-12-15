@@ -328,20 +328,75 @@ def preload_reranker(spec=None):
 #   query augmentation
 # ------------------------
 import csv
+import re
 from pathlib import Path
 
-def load_acronyms(path: str | Path) -> dict[str, list[str]]:
-    """Load acronym -> expansions from a CSV with columns: acronym,expansion"""
-    acronyms: dict[str, list[str]] = {}
+DATA_DIR = Path(__file__).resolve().parent / "data"
+ACRONYMS_CSV = Path(os.getenv("QUERY_ACRONYMS_CSV") or DATA_DIR / "acronyms.csv")
+SYNONYMS_CSV = Path(os.getenv("QUERY_SYNONYMS_CSV") or DATA_DIR / "synonyms.csv")
+
+# Several expansions / synonyms may share one cell, separated by ';' or '|'.
+_CELL_SPLIT = re.compile(r"[;|]")
+
+
+def _norm_header(name):
+    """'ACRONIMO)' / 'Full Term' -> 'acronimo' / 'fullterm' (tolerates typos)."""
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _cell_values(cell):
+    return [v.strip().lower() for v in _CELL_SPLIT.split(cell or "") if v.strip()]
+
+
+def load_acronyms(path):
+    """Load the handcrafted acronym table. Returns (acronyms_en, acronyms_it),
+    each {acronym (lowercase): [expansion, ...]}.
+
+    CSV columns (header names are matched ignoring case/punctuation):
+        ACRONYM, Full Term        English acronym and its expansion(s)
+        ACRONIMO, Scioglimento    Italian acronym and its expansion(s)
+    A row may fill one side or both. Expansions in one cell are separated by
+    ';' or '|'. A missing file is not fatal: expansion is simply off.
+    """
+    acronyms_en, acronyms_it = {}, {}
+    path = Path(path)
+    if not path.is_file():
+        logger.warning("acronyms file %s not found: acronym expansion disabled", path)
+        return acronyms_en, acronyms_it
+    pairs = (("acronym", "fullterm", acronyms_en),
+             ("acronimo", "scioglimento", acronyms_it))
     with open(path, newline="", encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
-            key = row["acronym"].strip().lower()
-            value = row["expansion"].strip().lower()
-            # TODO: add second language
-            if key and value:
-                acronyms.setdefault(key, []).append(value)
-    return acronyms
+            row = {_norm_header(k): v for k, v in row.items()}
+            for key_col, value_col, table in pairs:
+                key = (row.get(key_col) or "").strip().lower()
+                values = _cell_values(row.get(value_col))
+                if key and values:
+                    bucket = table.setdefault(key, [])
+                    bucket.extend(v for v in values if v not in bucket)
+    return acronyms_en, acronyms_it
 
-query_acronyms = load_acronyms('acronyms.csv')
 
-query_synonyms: dict[str, list[str]]
+def load_synonyms(path):
+    """Load handcrafted synonym groups: one row = one group, in a `terms`
+    column separated by ';' or '|'. Returns {term (lowercase): [other terms]},
+    symmetric, so every member of a group finds the others. Missing file =>
+    empty (synonym expansion off)."""
+    synonyms = {}
+    path = Path(path)
+    if not path.is_file():
+        logger.warning("synonyms file %s not found: synonym expansion disabled", path)
+        return synonyms
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            row = {_norm_header(k): v for k, v in row.items()}
+            group = _cell_values(row.get("terms"))
+            for term in group:
+                bucket = synonyms.setdefault(term, [])
+                bucket.extend(t for t in group if t != term and t not in bucket)
+    return synonyms
+
+
+# Loaded once at import; every query reads them.
+query_acronyms_en, query_acronyms_it = load_acronyms(ACRONYMS_CSV)
+query_synonyms = load_synonyms(SYNONYMS_CSV)
